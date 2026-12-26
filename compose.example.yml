@@ -1,0 +1,14 @@
+services:
+  tl-sg108e-exporter:
+    build: .
+    container_name: tl-sg108e-exporter
+    restart: unless-stopped
+    read_only: true
+    user: "1000:1000"
+    env_file:
+      - .env
+    ports:
+      - "9108:9108/tcp"
+      # Bind SNMP to loopback by default to avoid UDP amplification exposure.
+      # Change to your LAN/mgmt IP only if polled from another host.
+      - "127.0.0.1:1161:1161/udp"
