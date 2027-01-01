@@ -173,6 +173,61 @@ class TestExporter(unittest.TestCase):
         self.assertEqual(es, exp.SNMP_ERR_GEN_ERR)
         self.assertEqual(vbs, [])
 
+    def test_cable_diag_signed_parsing_and_metrics(self):
+        html = "var cablestate=[-1,1,2,-1];\nvar cablelength=[-1,1,12,-1];"
+        cs = exp._parse_signed_int_array_eq(html, "cablestate", "CableDiagRpm.htm")
+        cl = exp._parse_signed_int_array_eq(html, "cablelength", "CableDiagRpm.htm")
+        self.assertEqual(cs, [-1, 1, 2, -1])
+        self.assertEqual(cl, [-1, 1, 12, -1])
+        with self.assertRaises(ValueError):
+            exp._parse_signed_int_array_eq("var cablestate=[1\nfoo]", "cablestate", "CableDiagRpm.htm")
+
+        c = _seeded_collector(4)
+        s = c._snapshot
+        c._snapshot = exp.Snapshot(
+            ts_mono=s.ts_mono,
+            ts_wall=s.ts_wall,
+            sysinfo_ts_mono=s.sysinfo_ts_mono,
+            sysinfo=s.sysinfo,
+            num_ports=s.num_ports,
+            states=s.states,
+            links=s.links,
+            pkts=s.pkts,
+            sorted_oids=s.sorted_oids,
+            entries=s.entries,
+            obj_prefixes=s.obj_prefixes,
+            cable_states=tuple(cs),
+            cable_lengths=tuple(cl),
+        )
+        out = c.format_prometheus()
+        self.assertIn('tl_sg108e_port_cable_state{host="192.0.2.8",port="2",device="Port2"} 1', out)
+        self.assertIn('tl_sg108e_port_cable_state{host="192.0.2.8",port="3",device="Port3"} 2', out)
+        self.assertIn('tl_sg108e_port_cable_distance_m{host="192.0.2.8",port="3",device="Port3"} 12', out)
+
+    def test_auto_tdr_env_and_cached_timestamp_metric(self):
+        import os
+        old = dict(os.environ)
+        try:
+            os.environ.update({
+                "SWITCH_HOST": "192.0.2.8",
+                "SWITCH_USER": "a",
+                "SWITCH_PASS": "b",
+                "SNMP_PORT": "0",
+                "AUTO_TDR_PORTS": "4,8",
+                "AUTO_TDR_COOLDOWN_SEC": "900",
+            })
+            cfg = exp.Config.from_env()
+            self.assertEqual(cfg.auto_tdr_ports, frozenset({4, 8}))
+            self.assertEqual(cfg.auto_tdr_cooldown_sec, 900.0)
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+
+        c = _seeded_collector(8)
+        c._cached_cable[8] = (2, 11, 1700000000.5)
+        out = c.format_prometheus()
+        self.assertIn('tl_sg108e_port_cable_last_auto_tdr_timestamp_seconds{host="192.0.2.8",port="8",device="Port8"} 1700000000.500', out)
+
     def test_config_rejects_empty_community(self):
         import os
         old = dict(os.environ)

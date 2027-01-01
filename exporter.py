@@ -90,6 +90,8 @@ class Config:
     metric_prefix: str = "tl_sg108e"
     sys_contact: str = ""
     sys_location: str = ""
+    auto_tdr_ports: frozenset[int] = frozenset()
+    auto_tdr_cooldown_sec: float = 1800.0
     max_response_bytes: int = MAX_RESPONSE_BYTES
     max_varbinds: int = MAX_VARBINDS
 
@@ -128,6 +130,14 @@ class Config:
         prefix = os.environ.get("METRIC_PREFIX", "tl_sg108e").strip()
         if not re.fullmatch(r"[a-zA-Z_:][a-zA-Z0-9_:]*", prefix):
             raise ValueError(f"Invalid METRIC_PREFIX: {prefix!r}")
+        raw_tdr = os.environ.get("AUTO_TDR_PORTS", "").strip()
+        auto_tdr_ports = frozenset(
+            int(tok.strip()) for tok in raw_tdr.split(",") if tok.strip()
+        )
+        for p in auto_tdr_ports:
+            if not (1 <= p <= 64):
+                raise ValueError(f"Invalid port in AUTO_TDR_PORTS: {p}")
+        auto_tdr_cooldown = _parse_nonneg_float(os.environ.get("AUTO_TDR_COOLDOWN_SEC", "1800"), "AUTO_TDR_COOLDOWN_SEC")
 
         return cls(
             switch_host=host,
@@ -149,6 +159,8 @@ class Config:
             metric_prefix=prefix,
             sys_contact=os.environ.get("SYS_CONTACT", ""),
             sys_location=os.environ.get("SYS_LOCATION", ""),
+            auto_tdr_ports=auto_tdr_ports,
+            auto_tdr_cooldown_sec=auto_tdr_cooldown,
         )
 
 
@@ -171,6 +183,13 @@ def _parse_int_array(html: str, key: str, source: str = "HTML") -> list[int]:
     m = re.search(rf"\b{re.escape(key)}\s*:\s*\[([0-9,\s]+)\]", html)
     if not m:
         raise ValueError(f"Missing integer array {key!r} in {source}")
+    return [int(x.strip()) for x in m.group(1).split(",") if x.strip()]
+
+
+def _parse_signed_int_array_eq(html: str, key: str, source: str = "HTML") -> list[int]:
+    m = re.search(rf"\b{re.escape(key)}\s*=\s*\[([-0-9,\s]+)\]", html)
+    if not m:
+        raise ValueError(f"Missing signed integer array {key!r} in {source}")
     return [int(x.strip()) for x in m.group(1).split(",") if x.strip()]
 
 
@@ -214,6 +233,8 @@ class Snapshot:
     sorted_oids: tuple[tuple[int, ...], ...]
     entries: dict[tuple[int, ...], tuple[int, object]]
     obj_prefixes: frozenset[tuple[int, ...]]
+    cable_states: tuple[int, ...] = ()
+    cable_lengths: tuple[int, ...] = ()
 
 
 class SwitchCollector:
@@ -229,6 +250,8 @@ class SwitchCollector:
         self._scrape_errors: int = 0
         self._last_ok_wall: float = 0.0
         self._last_err_msg: str = ""
+        self._cached_cable: dict[int, tuple[int, int, float]] = {}
+        self._last_tdr_mono: dict[int, float] = {}
 
     def _port_name(self, port: int) -> str:
         if self.cfg.port_names and port in self.cfg.port_names:
@@ -261,6 +284,59 @@ class SwitchCollector:
             links = _parse_int_array(stats_html, "link_status", "PortStatisticsRpm.htm")
             pkts = _parse_int_array(stats_html, "pkts", "PortStatisticsRpm.htm")
             detected_ports = _parse_optional_int(stats_html, "max_port_num")
+
+            cable_states: tuple[int, ...] = ()
+            cable_lengths: tuple[int, ...] = ()
+            try:
+                diag_html = _read_limited(opener, f"{base}/CableDiagRpm.htm", self.cfg.http_timeout_sec)
+                cs = _parse_signed_int_array_eq(diag_html, "cablestate", "CableDiagRpm.htm")
+                cl = _parse_signed_int_array_eq(diag_html, "cablelength", "CableDiagRpm.htm")
+                cable_states = tuple(cs)
+                cable_lengths = tuple(cl)
+            except Exception as exc:
+                LOG.debug("CableDiagRpm.htm unavailable on %s: %s", self.cfg.switch_host, exc)
+
+            # Optional one-shot TDR on 1000->100 Mbps regression for opted-in ports.
+            prev_links = self._snapshot.links if self._snapshot is not None else ()
+            if self.cfg.auto_tdr_ports and prev_links:
+                now_mono = time.monotonic()
+                for port in sorted(self.cfg.auto_tdr_ports):
+                    idx = port - 1
+                    if idx >= len(prev_links) or idx >= len(links):
+                        continue
+                    _, prev_spd, _ = LINK_MAP.get(prev_links[idx], (0, 0, 0))
+                    _, cur_spd, _ = LINK_MAP.get(links[idx], (0, 0, 0))
+                    if prev_spd == 1000 and cur_spd == 100:
+                        if (now_mono - self._last_tdr_mono.get(port, -1e9)) < self.cfg.auto_tdr_cooldown_sec:
+                            continue
+                        self._last_tdr_mono[port] = now_mono
+                        LOG.warning("Port %d regressed 1000->100 Mbps; running one-shot TDR", port)
+                        try:
+                            tdr_html = _read_limited(
+                                opener,
+                                f"{base}/cable_diag_get.cgi?chk_{port}={port}&Apply=Apply",
+                                max(15.0, self.cfg.http_timeout_sec),
+                            )
+                            tcs = _parse_signed_int_array_eq(tdr_html, "cablestate", "cable_diag_get.cgi")
+                            tcl = _parse_signed_int_array_eq(tdr_html, "cablelength", "cable_diag_get.cgi")
+                            if idx < len(tcs) and idx < len(tcl):
+                                self._cached_cable[port] = (tcs[idx], tcl[idx], time.time())
+                                LOG.warning("Port %d TDR result: state=%d distance=%dm", port, tcs[idx], tcl[idx])
+                        except Exception as exc:
+                            LOG.warning("Port %d auto-TDR failed: %s", port, exc)
+
+            # Overlay cached regression-time TDR results so logout resets don't erase them.
+            if self._cached_cable:
+                n_ports = self.cfg.num_ports or detected_ports or len(links)
+                cs_list = list(cable_states[:n_ports]) if len(cable_states) >= n_ports else [-1] * n_ports
+                cl_list = list(cable_lengths[:n_ports]) if len(cable_lengths) >= n_ports else [-1] * n_ports
+                for port, (st_val, dist_val, _ts) in self._cached_cable.items():
+                    idx = port - 1
+                    if idx < n_ports and cs_list[idx] == -1:
+                        cs_list[idx] = st_val
+                        cl_list[idx] = dist_val
+                cable_states = tuple(cs_list)
+                cable_lengths = tuple(cl_list)
 
             if need_sysinfo or not sysinfo:
                 info_html = _read_limited(opener, f"{base}/SystemInfoRpm.htm", self.cfg.http_timeout_sec)
@@ -300,6 +376,8 @@ class SwitchCollector:
             "states": tuple(states[:num_ports]),
             "links": tuple(links[:num_ports]),
             "pkts": tuple(pkts[: num_ports * 4]),
+            "cable_states": cable_states[:num_ports] if len(cable_states) >= num_ports else (),
+            "cable_lengths": cable_lengths[:num_ports] if len(cable_lengths) >= num_ports else (),
             "num_ports": num_ports,
             "sysinfo": sysinfo,
             "sysinfo_updated": sysinfo_updated,
@@ -433,6 +511,8 @@ class SwitchCollector:
                     sorted_oids=sorted_oids,
                     entries=entries,
                     obj_prefixes=prefixes,
+                    cable_states=raw.get("cable_states", ()),
+                    cable_lengths=raw.get("cable_lengths", ()),
                 )
                 self._snapshot = new_snap
                 self._last_duration_sec = dur
@@ -509,6 +589,24 @@ class SwitchCollector:
             lines.append(f"{p}_port_tx_bad_packets_total{{{lbl}}} {snap.pkts[pidx + 1]}")
             lines.append(f"{p}_port_rx_good_packets_total{{{lbl}}} {snap.pkts[pidx + 2]}")
             lines.append(f"{p}_port_rx_bad_packets_total{{{lbl}}} {snap.pkts[pidx + 3]}")
+        if len(snap.cable_states) >= snap.num_ports and len(snap.cable_lengths) >= snap.num_ports:
+            lines.append(f"# HELP {p}_port_cable_state Last passive TDR result (-1=untested,0=no_cable,1=normal,2=open,3=short,4=open_short,5=cross)")
+            lines.append(f"# TYPE {p}_port_cable_state gauge")
+            lines.append(f"# HELP {p}_port_cable_distance_m Last passive TDR fault/cable distance in meters (-1=untested)")
+            lines.append(f"# TYPE {p}_port_cable_distance_m gauge")
+            for port in range(1, snap.num_ports + 1):
+                idx = port - 1
+                dev_lbl = _escape_prom_label(self._port_name(port))
+                lbl = f'host="{host_lbl}",port="{port}",device="{dev_lbl}"'
+                lines.append(f"{p}_port_cable_state{{{lbl}}} {snap.cable_states[idx]}")
+                lines.append(f"{p}_port_cable_distance_m{{{lbl}}} {snap.cable_lengths[idx]}")
+        if self._cached_cable:
+            lines.append(f"# HELP {p}_port_cable_last_auto_tdr_timestamp_seconds Unix time of last auto-TDR triggered by 1000->100 regression")
+            lines.append(f"# TYPE {p}_port_cable_last_auto_tdr_timestamp_seconds gauge")
+            for port, (_st, _dist, ts_wall) in sorted(self._cached_cable.items()):
+                dev_lbl = _escape_prom_label(self._port_name(port))
+                lbl = f'host="{host_lbl}",port="{port}",device="{dev_lbl}"'
+                lines.append(f"{p}_port_cable_last_auto_tdr_timestamp_seconds{{{lbl}}} {ts_wall:.3f}")
         return "\n".join(lines) + "\n"
 
 
