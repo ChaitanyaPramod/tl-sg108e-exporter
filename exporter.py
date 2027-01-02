@@ -190,7 +190,14 @@ def _parse_signed_int_array_eq(html: str, key: str, source: str = "HTML") -> lis
     m = re.search(rf"\b{re.escape(key)}\s*=\s*\[([-0-9,\s]+)\]", html)
     if not m:
         raise ValueError(f"Missing signed integer array {key!r} in {source}")
-    return [int(x.strip()) for x in m.group(1).split(",") if x.strip()]
+    items = m.group(1).split(",")
+    vals: list[int] = []
+    for raw in items:
+        tok = raw.strip()
+        if not re.fullmatch(r"-?\d+", tok):
+            raise ValueError(f"Invalid or empty element in {key!r} from {source}: {raw!r}")
+        vals.append(int(tok))
+    return vals
 
 
 def _parse_optional_int(html: str, key: str) -> int | None:
@@ -297,6 +304,7 @@ class SwitchCollector:
                 LOG.debug("CableDiagRpm.htm unavailable on %s: %s", self.cfg.switch_host, exc)
 
             # Optional one-shot TDR on 1000->100 Mbps regression for opted-in ports.
+            fresh_tdr_ports: set[int] = set()
             prev_links = self._snapshot.links if self._snapshot is not None else ()
             if self.cfg.auto_tdr_ports and prev_links:
                 now_mono = time.monotonic()
@@ -321,22 +329,10 @@ class SwitchCollector:
                             tcl = _parse_signed_int_array_eq(tdr_html, "cablelength", "cable_diag_get.cgi")
                             if idx < len(tcs) and idx < len(tcl):
                                 self._cached_cable[port] = (tcs[idx], tcl[idx], time.time())
+                                fresh_tdr_ports.add(port)
                                 LOG.warning("Port %d TDR result: state=%d distance=%dm", port, tcs[idx], tcl[idx])
                         except Exception as exc:
                             LOG.warning("Port %d auto-TDR failed: %s", port, exc)
-
-            # Overlay cached regression-time TDR results so logout resets don't erase them.
-            if self._cached_cable:
-                n_ports = self.cfg.num_ports or detected_ports or len(links)
-                cs_list = list(cable_states[:n_ports]) if len(cable_states) >= n_ports else [-1] * n_ports
-                cl_list = list(cable_lengths[:n_ports]) if len(cable_lengths) >= n_ports else [-1] * n_ports
-                for port, (st_val, dist_val, _ts) in self._cached_cable.items():
-                    idx = port - 1
-                    if idx < n_ports and cs_list[idx] == -1:
-                        cs_list[idx] = st_val
-                        cl_list[idx] = dist_val
-                cable_states = tuple(cs_list)
-                cable_lengths = tuple(cl_list)
 
             if need_sysinfo or not sysinfo:
                 info_html = _read_limited(opener, f"{base}/SystemInfoRpm.htm", self.cfg.http_timeout_sec)
@@ -362,8 +358,8 @@ class SwitchCollector:
                     LOG.warning("Switch logout failed: %s", exc)
 
         num_ports = self.cfg.num_ports or detected_ports or len(links)
-        if num_ports <= 0:
-            raise ValueError("Unable to determine switch port count")
+        if num_ports <= 0 or num_ports > 64:
+            raise ValueError(f"Invalid switch port count: {num_ports}")
         if len(states) < num_ports or len(links) < num_ports or len(pkts) < num_ports * 4:
             raise ValueError(
                 f"Short switch arrays for {num_ports} ports: state={len(states)} link_status={len(links)} pkts={len(pkts)}"
@@ -371,6 +367,18 @@ class SwitchCollector:
         for p in range(num_ports):
             if links[p] not in LINK_MAP:
                 LOG.warning("Port %d reported unknown link_status=%d", p + 1, links[p])
+
+        # Overlay fresh TDR results unconditionally and older cached results only where switch reports -1.
+        if self._cached_cable:
+            cs_list = list(cable_states[:num_ports]) if len(cable_states) >= num_ports else [-1] * num_ports
+            cl_list = list(cable_lengths[:num_ports]) if len(cable_lengths) >= num_ports else [-1] * num_ports
+            for port, (st_val, dist_val, _ts) in self._cached_cable.items():
+                idx = port - 1
+                if idx < num_ports and (port in fresh_tdr_ports or cs_list[idx] == -1):
+                    cs_list[idx] = st_val
+                    cl_list[idx] = dist_val
+            cable_states = tuple(cs_list)
+            cable_lengths = tuple(cl_list)
 
         return {
             "states": tuple(states[:num_ports]),

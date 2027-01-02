@@ -181,6 +181,10 @@ class TestExporter(unittest.TestCase):
         self.assertEqual(cl, [-1, 1, 12, -1])
         with self.assertRaises(ValueError):
             exp._parse_signed_int_array_eq("var cablestate=[1\nfoo]", "cablestate", "CableDiagRpm.htm")
+        with self.assertRaises(ValueError):
+            exp._parse_signed_int_array_eq("var cablestate=[1,,2,3]", "cablestate", "CableDiagRpm.htm")
+        with self.assertRaises(ValueError):
+            exp._parse_signed_int_array_eq("var cablestate=[1,2,]", "cablestate", "CableDiagRpm.htm")
 
         c = _seeded_collector(4)
         s = c._snapshot
@@ -227,6 +231,41 @@ class TestExporter(unittest.TestCase):
         c._cached_cable[8] = (2, 11, 1700000000.5)
         out = c.format_prometheus()
         self.assertIn('tl_sg108e_port_cable_last_auto_tdr_timestamp_seconds{host="192.0.2.8",port="8",device="Port8"} 1700000000.500', out)
+
+    def test_auto_tdr_fresh_overwrites_pretest_and_bounds_num_ports(self):
+        from dataclasses import replace
+        from unittest import mock
+        cfg = exp.Config(
+            switch_host="192.0.2.8",
+            switch_user="admin",
+            switch_pass="pw",
+            snmp_port=0,
+            auto_tdr_ports=frozenset({2}),
+            auto_tdr_cooldown_sec=1800.0,
+        )
+        c = exp.SwitchCollector(cfg)
+        c._snapshot = replace(_seeded_collector(2)._snapshot, links=(6, 6))  # both ports at 1000 Mbps
+        responses = [
+            "",  # logon.cgi
+            "var state:[1,1]; var link_status:[6,5]; var pkts:[1,0,1,0,1,0,1,0]; var max_port_num=2;",
+            "var cablestate=[1,1]; var cablelength=[5,7];",  # pre-test CableDiagRpm.htm
+            "var cablestate=[1,2]; var cablelength=[5,12];",  # fresh cable_diag_get.cgi
+            "",  # Logout.htm
+        ]
+        with mock.patch.object(exp, "_read_limited", side_effect=responses):
+            raw = c._fetch_switch({"mac": "00:11:22:33:44:55"}, False)
+        self.assertEqual(raw["cable_states"], (1, 2))
+        self.assertEqual(raw["cable_lengths"], (5, 12))
+
+        bad_responses = [
+            "",
+            "var state:[1,1]; var link_status:[6,6]; var pkts:[1,0,1,0,1,0,1,0]; var max_port_num=1000000000;",
+            "var cablestate=[1,1]; var cablelength=[5,7];",
+            "",
+        ]
+        with mock.patch.object(exp, "_read_limited", side_effect=bad_responses):
+            with self.assertRaises(ValueError):
+                c._fetch_switch({"mac": "00:11:22:33:44:55"}, False)
 
     def test_config_rejects_empty_community(self):
         import os
