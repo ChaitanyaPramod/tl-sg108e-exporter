@@ -228,11 +228,11 @@ class TestExporter(unittest.TestCase):
             os.environ.update(old)
 
         c = _seeded_collector(8)
-        c._cached_cable[8] = (2, 11, 1700000000.5)
+        c._cached_cable[8] = (2, 11, 1700000000.5, 1000)
         out = c.format_prometheus()
         self.assertIn('tl_sg108e_port_cable_last_auto_tdr_timestamp_seconds{host="192.0.2.8",port="8",device="Port8"} 1700000000.500', out)
 
-    def test_auto_tdr_fresh_overwrites_pretest_and_bounds_num_ports(self):
+    def test_auto_tdr_queued_bounded_and_bounds_num_ports(self):
         from dataclasses import replace
         from unittest import mock
         cfg = exp.Config(
@@ -240,22 +240,37 @@ class TestExporter(unittest.TestCase):
             switch_user="admin",
             switch_pass="pw",
             snmp_port=0,
-            auto_tdr_ports=frozenset({2}),
+            auto_tdr_ports=frozenset({1, 2}),
             auto_tdr_cooldown_sec=1800.0,
         )
         c = exp.SwitchCollector(cfg)
         c._snapshot = replace(_seeded_collector(2)._snapshot, links=(6, 6))  # both ports at 1000 Mbps
+        # Both ports drop to 100 Mbps: _fetch_switch publishes stats immediately without running TDR
         responses = [
             "",  # logon.cgi
-            "var state:[1,1]; var link_status:[6,5]; var pkts:[1,0,1,0,1,0,1,0]; var max_port_num=2;",
-            "var cablestate=[1,1]; var cablelength=[5,7];",  # pre-test CableDiagRpm.htm
-            "var cablestate=[1,2]; var cablelength=[5,12];",  # fresh cable_diag_get.cgi
+            "var state:[1,1]; var link_status:[5,5]; var pkts:[1,0,1,0,1,0,1,0]; var max_port_num=2;",
+            "var cablestate=[1,1]; var cablelength=[5,7];",
             "",  # Logout.htm
         ]
-        with mock.patch.object(exp, "_read_limited", side_effect=responses):
+        with mock.patch.object(exp, "_read_limited", side_effect=responses) as m:
             raw = c._fetch_switch({"mac": "00:11:22:33:44:55"}, False)
-        self.assertEqual(raw["cable_states"], (1, 2))
-        self.assertEqual(raw["cable_lengths"], (5, 12))
+        self.assertEqual(m.call_count, 4)  # no inline cable_diag_get.cgi
+        self.assertEqual(raw["links"], (5, 5))
+        self.assertEqual(c._pending_tdr, {1: 1000, 2: 1000})
+
+        # Update snapshot as get_snapshot would, then run bounded budget=1: only port 1 runs, port 2 remains queued
+        c._snapshot = replace(c._snapshot, links=raw["links"], cable_states=raw["cable_states"], cable_lengths=raw["cable_lengths"])
+        tdr_responses = [
+            "",  # logon.cgi
+            "var cablestate=[2,1]; var cablelength=[12,7];",  # cable_diag_get.cgi for port 1
+            "",  # Logout.htm
+        ]
+        with mock.patch.object(exp, "_read_limited", side_effect=tdr_responses):
+            done = c.run_pending_tdr(max_items=1)
+        self.assertEqual(done, 1)
+        self.assertEqual(c._pending_tdr, {2: 1000})
+        self.assertEqual(c._snapshot.cable_states, (2, 1))
+        self.assertEqual(c._snapshot.cable_lengths, (12, 7))
 
         bad_responses = [
             "",
@@ -267,40 +282,78 @@ class TestExporter(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c._fetch_switch({"mac": "00:11:22:33:44:55"}, False)
 
-    def test_auto_tdr_100_to_10_and_link_down(self):
+    def test_auto_tdr_skips_unknown_link_codes_and_clears_on_recovery(self):
         from dataclasses import replace
         from unittest import mock
 
-        cfg_ds = exp.Config(switch_host="192.0.2.8", switch_user="a", switch_pass="b", snmp_port=0, auto_tdr_ports=frozenset({2}))
-        # 100->10 downshift triggers
-        c1 = exp.SwitchCollector(cfg_ds)
-        c1._snapshot = replace(_seeded_collector(2)._snapshot, links=(6, 5))  # port 2 at 100Mbps
-        res_100_10 = [
+        cfg = exp.Config(switch_host="192.0.2.8", switch_user="a", switch_pass="b", snmp_port=0, auto_tdr_ports=frozenset({2}))
+        # Unknown link code 99 must NOT queue TDR
+        c0 = exp.SwitchCollector(cfg)
+        c0._snapshot = replace(_seeded_collector(2)._snapshot, links=(6, 6))
+        with mock.patch.object(exp, "_read_limited", side_effect=[
+            "",
+            "var state:[1,1]; var link_status:[6,99]; var pkts:[1,0,1,0,1,0,1,0]; var max_port_num=2;",
+            "var cablestate=[-1,-1]; var cablelength=[-1,-1];",
+            "",
+        ]):
+            c0._fetch_switch({"mac": "00:11:22:33:44:55"}, False)
+        self.assertEqual(c0._pending_tdr, {})
+
+        # 100->10 downshift queues TDR
+        c1 = exp.SwitchCollector(cfg)
+        c1._snapshot = replace(_seeded_collector(2)._snapshot, links=(6, 5))
+        with mock.patch.object(exp, "_read_limited", side_effect=[
             "",
             "var state:[1,1]; var link_status:[6,3]; var pkts:[1,0,1,0,1,0,1,0]; var max_port_num=2;",
             "var cablestate=[-1,-1]; var cablelength=[-1,-1];",
+            "",
+        ]):
+            raw = c1._fetch_switch({"mac": "00:11:22:33:44:55"}, False)
+        self.assertEqual(c1._pending_tdr, {2: 100})
+        c1._snapshot = replace(c1._snapshot, links=raw["links"], cable_states=raw["cable_states"], cable_lengths=raw["cable_lengths"])
+        with mock.patch.object(exp, "_read_limited", side_effect=[
+            "",
             "var cablestate=[-1,3]; var cablelength=[-1,9];",
             "",
-        ]
-        with mock.patch.object(exp, "_read_limited", side_effect=res_100_10):
-            raw = c1._fetch_switch({"mac": "00:11:22:33:44:55"}, False)
-        self.assertEqual(raw["cable_states"], (-1, 3))
-        self.assertEqual(raw["cable_lengths"], (-1, 9))
+        ]):
+            c1.run_pending_tdr(max_items=1)
+        self.assertEqual(c1._snapshot.cable_states, (-1, 3))
+        self.assertEqual(c1._snapshot.cable_lengths, (-1, 9))
 
-        # 1000->0 link loss triggers under the single AUTO_TDR_PORTS flag
-        c2 = exp.SwitchCollector(cfg_ds)
+        # 1000->0 link loss queues TDR; after recovery to 1000 Mbps, fault overlay clears while timestamp stays
+        c2 = exp.SwitchCollector(cfg)
         c2._snapshot = replace(_seeded_collector(2)._snapshot, links=(6, 6))
-        res_down_tdr = [
+        with mock.patch.object(exp, "_read_limited", side_effect=[
             "",
             "var state:[1,1]; var link_status:[6,0]; var pkts:[1,0,1,0,1,0,1,0]; var max_port_num=2;",
             "var cablestate=[-1,-1]; var cablelength=[-1,-1];",
+            "",
+        ]):
+            raw2 = c2._fetch_switch({"mac": "00:11:22:33:44:55"}, False)
+        self.assertEqual(c2._pending_tdr, {2: 1000})
+        c2._snapshot = replace(c2._snapshot, links=raw2["links"], cable_states=raw2["cable_states"], cable_lengths=raw2["cable_lengths"])
+        with mock.patch.object(exp, "_read_limited", side_effect=[
+            "",
             "var cablestate=[-1,2]; var cablelength=[-1,14];",
             "",
-        ]
-        with mock.patch.object(exp, "_read_limited", side_effect=res_down_tdr):
-            raw2 = c2._fetch_switch({"mac": "00:11:22:33:44:55"}, False)
-        self.assertEqual(raw2["cable_states"], (-1, 2))
-        self.assertEqual(raw2["cable_lengths"], (-1, 14))
+        ]):
+            c2.run_pending_tdr(max_items=1)
+        self.assertEqual(c2._snapshot.cable_states, (-1, 2))
+        self.assertEqual(c2._snapshot.cable_lengths, (-1, 14))
+
+        # Recover port 2 to 1000 Mbps (link_status=6); switch resets CableDiagRpm.htm to -1
+        with mock.patch.object(exp, "_read_limited", side_effect=[
+            "",
+            "var state:[1,1]; var link_status:[6,6]; var pkts:[1,0,1,0,1,0,1,0]; var max_port_num=2;",
+            "var cablestate=[-1,-1]; var cablelength=[-1,-1];",
+            "",
+        ]):
+            raw_rec = c2._fetch_switch({"mac": "00:11:22:33:44:55"}, False)
+        self.assertEqual(raw_rec["cable_states"], (-1, -1))
+        self.assertEqual(raw_rec["cable_lengths"], (-1, -1))
+        c2._snapshot = replace(c2._snapshot, links=raw_rec["links"], cable_states=raw_rec["cable_states"], cable_lengths=raw_rec["cable_lengths"])
+        prom = c2.format_prometheus()
+        self.assertIn('tl_sg108e_port_cable_last_auto_tdr_timestamp_seconds{host="192.0.2.8",port="2",device="Port2"}', prom)
 
     def test_config_rejects_empty_community(self):
         import os
