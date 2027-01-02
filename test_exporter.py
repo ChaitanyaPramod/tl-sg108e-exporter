@@ -228,7 +228,8 @@ class TestExporter(unittest.TestCase):
             os.environ.update(old)
 
         c = _seeded_collector(8)
-        c._cached_cable[8] = (2, 11, 1700000000.5, 1000)
+        c._cached_cable[8] = (2, 11, 1700000000.5, 1000, 100)
+        c._last_tdr_ts[8] = 1700000000.5
         out = c.format_prometheus()
         self.assertIn('tl_sg108e_port_cable_last_auto_tdr_timestamp_seconds{host="192.0.2.8",port="8",device="Port8"} 1700000000.500', out)
 
@@ -341,7 +342,7 @@ class TestExporter(unittest.TestCase):
         self.assertEqual(c2._snapshot.cable_states, (-1, 2))
         self.assertEqual(c2._snapshot.cable_lengths, (-1, 14))
 
-        # Recover port 2 to 1000 Mbps (link_status=6); switch resets CableDiagRpm.htm to -1
+        # Recover port 2 to 1000 Mbps (link_status=6); cached entry must be invalidated while timestamp stays
         with mock.patch.object(exp, "_read_limited", side_effect=[
             "",
             "var state:[1,1]; var link_status:[6,6]; var pkts:[1,0,1,0,1,0,1,0]; var max_port_num=2;",
@@ -351,9 +352,60 @@ class TestExporter(unittest.TestCase):
             raw_rec = c2._fetch_switch({"mac": "00:11:22:33:44:55"}, False)
         self.assertEqual(raw_rec["cable_states"], (-1, -1))
         self.assertEqual(raw_rec["cable_lengths"], (-1, -1))
+        self.assertNotIn(2, c2._cached_cable)
         c2._snapshot = replace(c2._snapshot, links=raw_rec["links"], cable_states=raw_rec["cable_states"], cable_lengths=raw_rec["cable_lengths"])
         prom = c2.format_prometheus()
         self.assertIn('tl_sg108e_port_cable_last_auto_tdr_timestamp_seconds{host="192.0.2.8",port="2",device="Port2"}', prom)
+
+        # Drop again during cooldown: old fault MUST NOT reappear
+        with mock.patch.object(exp, "_read_limited", side_effect=[
+            "",
+            "var state:[1,1]; var link_status:[6,5]; var pkts:[1,0,1,0,1,0,1,0]; var max_port_num=2;",
+            "var cablestate=[-1,-1]; var cablelength=[-1,-1];",
+            "",
+        ]):
+            raw_drop2 = c2._fetch_switch({"mac": "00:11:22:33:44:55"}, False)
+        self.assertEqual(raw_drop2["cable_states"], (-1, -1))
+        self.assertEqual(raw_drop2["cable_lengths"], (-1, -1))
+
+        # Queued port that recovers before worker runs must be discarded without running TDR or setting cooldown
+        c3 = exp.SwitchCollector(cfg)
+        c3._snapshot = replace(_seeded_collector(2)._snapshot, links=(6, 6))
+        c3._pending_tdr[2] = 1000
+        with mock.patch.object(exp, "_read_limited") as m_tdr:
+            done3 = c3.run_pending_tdr(max_items=1)
+        self.assertEqual(done3, 0)
+        self.assertEqual(m_tdr.call_count, 0)
+        self.assertNotIn(2, c3._last_tdr_mono)
+
+        # Thread.start() failure resets _tdr_running so a later refresh can retry
+        c4 = exp.SwitchCollector(cfg)
+        c4._snapshot = replace(_seeded_collector(2)._snapshot, links=(6, 6), ts_mono=0.0)
+        with mock.patch.object(exp, "_read_limited", side_effect=[
+            "",
+            "var state:[1,1]; var link_status:[6,5]; var pkts:[1,0,1,0,1,0,1,0]; var max_port_num=2;",
+            "var cablestate=[-1,-1]; var cablelength=[-1,-1];",
+            "",
+        ]):
+            with mock.patch.object(exp.threading.Thread, "start", side_effect=RuntimeError("boom")):
+                snap4 = c4.get_snapshot(allow_stale=True, blocking=True)
+        self.assertEqual(snap4.links, (6, 5))
+        self.assertFalse(c4._tdr_running)
+        self.assertEqual(c4._pending_tdr, {2: 1000})
+
+        # Link-down cached result is also invalidated when link comes up at 100 Mbps (< 1000 Mbps)
+        c5 = exp.SwitchCollector(cfg)
+        c5._cached_cable[2] = (2, 14, 1700000001.0, 1000, 0)
+        c5._last_tdr_ts[2] = 1700000001.0
+        with mock.patch.object(exp, "_read_limited", side_effect=[
+            "",
+            "var state:[1,1]; var link_status:[6,5]; var pkts:[1,0,1,0,1,0,1,0]; var max_port_num=2;",
+            "var cablestate=[-1,-1]; var cablelength=[-1,-1];",
+            "",
+        ]):
+            raw5 = c5._fetch_switch({"mac": "00:11:22:33:44:55"}, False)
+        self.assertEqual(raw5["cable_states"], (-1, -1))
+        self.assertNotIn(2, c5._cached_cable)
 
     def test_config_rejects_empty_community(self):
         import os

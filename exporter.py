@@ -258,8 +258,10 @@ class SwitchCollector:
         self._scrape_errors: int = 0
         self._last_ok_wall: float = 0.0
         self._last_err_msg: str = ""
-        # port -> (cable_state, cable_distance_m, ts_wall, pre_drop_speed_mbps)
-        self._cached_cable: dict[int, tuple[int, int, float, int]] = {}
+        # port -> (cable_state, cable_distance_m, ts_wall, pre_drop_speed_mbps, tested_speed_mbps)
+        self._cached_cable: dict[int, tuple[int, int, float, int, int]] = {}
+        # port -> Unix timestamp of last completed auto-TDR (retained after recovery)
+        self._last_tdr_ts: dict[int, float] = {}
         self._last_tdr_mono: dict[int, float] = {}
         # port -> pre_drop_speed_mbps (FIFO via dict insertion order)
         self._pending_tdr: dict[int, int] = {}
@@ -365,21 +367,35 @@ class SwitchCollector:
                             self._pending_tdr[port] = prev_spd
                         LOG.warning("Port %d regressed %d->%d Mbps; queued for one-shot TDR", port, prev_spd, cur_spd)
 
-        # Overlay cached TDR results only while the port remains below its pre-drop speed
-        # and the switch reports -1 (untested).
+        # Invalidate cached TDR entries once the port recovers (returns to pre-drop speed,
+        # or comes up at any speed after a cached link-down result), while keeping _last_tdr_ts.
+        # Overlay remaining cached results only while the switch reports -1 (untested).
         with self._state_lock:
+            for port in list(self._cached_cable):
+                idx = port - 1
+                if idx >= num_ports:
+                    continue
+                cur_code = links[idx]
+                if cur_code not in LINK_MAP:
+                    continue
+                cur_spd = LINK_MAP[cur_code][1]
+                _st, _dist, _ts, pre_drop_spd, tested_spd = self._cached_cable[port]
+                if cur_spd >= pre_drop_spd or (tested_spd == 0 and cur_spd > 0):
+                    del self._cached_cable[port]
             cached_snapshot = dict(self._cached_cable)
         if cached_snapshot:
             cs_list = list(cable_states[:num_ports]) if len(cable_states) >= num_ports else [-1] * num_ports
             cl_list = list(cable_lengths[:num_ports]) if len(cable_lengths) >= num_ports else [-1] * num_ports
-            for port, (st_val, dist_val, _ts, pre_drop_spd) in cached_snapshot.items():
+            for port, (st_val, dist_val, _ts, pre_drop_spd, tested_spd) in cached_snapshot.items():
                 idx = port - 1
                 if idx >= num_ports or cs_list[idx] != -1:
                     continue
                 cur_code = links[idx]
-                if cur_code in LINK_MAP and LINK_MAP[cur_code][1] < pre_drop_spd:
-                    cs_list[idx] = st_val
-                    cl_list[idx] = dist_val
+                if cur_code in LINK_MAP:
+                    cur_spd = LINK_MAP[cur_code][1]
+                    if cur_spd < pre_drop_spd and not (tested_spd == 0 and cur_spd > 0):
+                        cs_list[idx] = st_val
+                        cl_list[idx] = dist_val
             cable_states = tuple(cs_list)
             cable_lengths = tuple(cl_list)
 
@@ -548,7 +564,12 @@ class SwitchCollector:
         finally:
             self._lock.release()
             if should_spawn_tdr:
-                threading.Thread(target=self._run_pending_tdr_worker, daemon=True).start()
+                try:
+                    threading.Thread(target=self._run_pending_tdr_worker, daemon=True).start()
+                except Exception as exc:
+                    with self._state_lock:
+                        self._tdr_running = False
+                    LOG.warning("Failed to start auto-TDR worker thread: %s", exc)
 
     def _run_pending_tdr_worker(self) -> None:
         try:
@@ -557,7 +578,7 @@ class SwitchCollector:
             with self._state_lock:
                 self._tdr_running = False
 
-    def _execute_tdr_port(self, port: int, pre_drop_spd: int) -> None:
+    def _execute_tdr_port(self, port: int, pre_drop_spd: int, tested_spd: int) -> None:
         cj = http.cookiejar.CookieJar()
         opener = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(cj),
@@ -586,16 +607,19 @@ class SwitchCollector:
             if idx < len(tcs) and idx < len(tcl):
                 ts_wall = time.time()
                 with self._state_lock:
-                    self._cached_cable[port] = (tcs[idx], tcl[idx], ts_wall, pre_drop_spd)
+                    self._cached_cable[port] = (tcs[idx], tcl[idx], ts_wall, pre_drop_spd, tested_spd)
+                    self._last_tdr_ts[port] = ts_wall
                 snap = self._snapshot
                 if snap is not None and idx < snap.num_ports:
                     cur_code = snap.links[idx]
-                    if cur_code in LINK_MAP and LINK_MAP[cur_code][1] < pre_drop_spd:
-                        cs_list = list(snap.cable_states[: snap.num_ports]) if len(snap.cable_states) >= snap.num_ports else [-1] * snap.num_ports
-                        cl_list = list(snap.cable_lengths[: snap.num_ports]) if len(snap.cable_lengths) >= snap.num_ports else [-1] * snap.num_ports
-                        cs_list[idx] = tcs[idx]
-                        cl_list[idx] = tcl[idx]
-                        self._snapshot = replace(snap, cable_states=tuple(cs_list), cable_lengths=tuple(cl_list))
+                    if cur_code in LINK_MAP:
+                        cur_spd = LINK_MAP[cur_code][1]
+                        if cur_spd < pre_drop_spd and not (tested_spd == 0 and cur_spd > 0):
+                            cs_list = list(snap.cable_states[: snap.num_ports]) if len(snap.cable_states) >= snap.num_ports else [-1] * snap.num_ports
+                            cl_list = list(snap.cable_lengths[: snap.num_ports]) if len(snap.cable_lengths) >= snap.num_ports else [-1] * snap.num_ports
+                            cs_list[idx] = tcs[idx]
+                            cl_list[idx] = tcl[idx]
+                            self._snapshot = replace(snap, cable_states=tuple(cs_list), cable_lengths=tuple(cl_list))
                 LOG.warning("Port %d TDR result: state=%d distance=%dm", port, tcs[idx], tcl[idx])
         except Exception as exc:
             LOG.warning("Port %d auto-TDR failed: %s", port, exc)
@@ -616,15 +640,26 @@ class SwitchCollector:
         try:
             while processed < max_items:
                 now_mono = time.monotonic()
+                snap = self._snapshot
                 with self._state_lock:
                     if not self._pending_tdr:
                         break
                     port = next(iter(self._pending_tdr))
                     pre_drop_spd = self._pending_tdr.pop(port)
+                    # Discard job if port recovered (or link code is unknown) before recording cooldown.
+                    idx = port - 1
+                    if snap is None or idx >= len(snap.links):
+                        continue
+                    cur_code = snap.links[idx]
+                    if cur_code not in LINK_MAP:
+                        continue
+                    cur_spd = LINK_MAP[cur_code][1]
+                    if cur_spd >= pre_drop_spd:
+                        continue
                     if (now_mono - self._last_tdr_mono.get(port, -1e9)) < self.cfg.auto_tdr_cooldown_sec:
                         continue
                     self._last_tdr_mono[port] = now_mono
-                self._execute_tdr_port(port, pre_drop_spd)
+                self._execute_tdr_port(port, pre_drop_spd, cur_spd)
                 processed += 1
             return processed
         finally:
@@ -702,7 +737,10 @@ class SwitchCollector:
                 lines.append(f"{p}_port_cable_state{{{lbl}}} {snap.cable_states[idx]}")
                 lines.append(f"{p}_port_cable_distance_m{{{lbl}}} {snap.cable_lengths[idx]}")
         with self._state_lock:
-            cached_ts_items = sorted((port, entry[2]) for port, entry in self._cached_cable.items())
+            ts_map = dict(self._last_tdr_ts)
+            for port, entry in self._cached_cable.items():
+                ts_map.setdefault(port, entry[2])
+            cached_ts_items = sorted(ts_map.items())
         if cached_ts_items:
             lines.append(f"# HELP {p}_port_cable_last_auto_tdr_timestamp_seconds Unix time of last auto-TDR triggered by link speed regression or link-down")
             lines.append(f"# TYPE {p}_port_cable_last_auto_tdr_timestamp_seconds gauge")
