@@ -407,6 +407,58 @@ class TestExporter(unittest.TestCase):
         self.assertEqual(raw5["cable_states"], (-1, -1))
         self.assertNotIn(2, c5._cached_cable)
 
+        # Further drop during cooldown (1000->100, TDR runs, then 100->0 during cooldown):
+        # clears stale 100 Mbps reading, keeps link-down queued, and lets other ready ports run.
+        cfg_multi = exp.Config(switch_host="192.0.2.8", switch_user="a", switch_pass="b", snmp_port=0, auto_tdr_ports=frozenset({1, 2}), auto_tdr_cooldown_sec=1800.0)
+        c6 = exp.SwitchCollector(cfg_multi)
+        c6._snapshot = replace(_seeded_collector(2)._snapshot, links=(6, 6))
+        with mock.patch.object(exp, "_read_limited", side_effect=[
+            "",
+            "var state:[1,1]; var link_status:[5,6]; var pkts:[1,0,1,0,1,0,1,0]; var max_port_num=2;",
+            "var cablestate=[-1,-1]; var cablelength=[-1,-1];",
+            "",
+        ]):
+            r6a = c6._fetch_switch({"mac": "00:11:22:33:44:55"}, False)
+        c6._snapshot = replace(c6._snapshot, links=r6a["links"], cable_states=r6a["cable_states"], cable_lengths=r6a["cable_lengths"])
+        with mock.patch.object(exp, "_read_limited", side_effect=[
+            "",
+            "var cablestate=[1,-1]; var cablelength=[10,-1];",
+            "",
+        ]):
+            self.assertEqual(c6.run_pending_tdr(max_items=1), 1)
+        self.assertEqual(c6._snapshot.cable_states, (1, -1))
+        # Now port 1 drops to 0 (during cooldown) and port 2 drops to 100 (ready)
+        with mock.patch.object(exp, "_read_limited", side_effect=[
+            "",
+            "var state:[1,1]; var link_status:[0,5]; var pkts:[1,0,1,0,1,0,1,0]; var max_port_num=2;",
+            "var cablestate=[-1,-1]; var cablelength=[-1,-1];",
+            "",
+        ]):
+            r6b = c6._fetch_switch({"mac": "00:11:22:33:44:55"}, False)
+        self.assertEqual(r6b["cable_states"], (-1, -1))  # stale 100 Mbps reading cleared
+        self.assertNotIn(1, c6._cached_cable)
+        self.assertEqual(c6._pending_tdr, {1: 100, 2: 1000})
+        c6._snapshot = replace(c6._snapshot, links=r6b["links"], cable_states=r6b["cable_states"], cable_lengths=r6b["cable_lengths"])
+        with mock.patch.object(exp, "_read_limited", side_effect=[
+            "",
+            "var cablestate=[-1,2]; var cablelength=[-1,11];",
+            "",
+        ]):
+            self.assertEqual(c6.run_pending_tdr(max_items=1), 1)
+        self.assertEqual(c6._pending_tdr, {1: 100})  # port 1 stayed queued while cooling down
+        self.assertEqual(c6._snapshot.cable_states, (-1, 2))
+
+        # Opportunistic lock: if _lock is held and a valid stale snapshot exists, get_snapshot returns it without blocking
+        c7 = exp.SwitchCollector(cfg)
+        seeded = replace(_seeded_collector(2)._snapshot, ts_mono=exp.time.monotonic() - 30.0)
+        c7._snapshot = seeded
+        self.assertTrue(c7._lock.acquire(blocking=False))
+        try:
+            got = c7.get_snapshot(allow_stale=True, blocking=True)
+            self.assertIs(got, seeded)
+        finally:
+            c7._lock.release()
+
     def test_config_rejects_empty_community(self):
         import os
         old = dict(os.environ)

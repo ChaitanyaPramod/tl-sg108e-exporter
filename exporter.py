@@ -345,9 +345,9 @@ class SwitchCollector:
                 LOG.warning("Port %d reported unknown link_status=%d", p + 1, links[p])
 
         # Queue speed drops / link-down events for bounded out-of-band TDR so stats publish immediately.
+        # Keep drops queued even during cooldown so a further drop is tested once cooldown expires.
         prev_links = self._snapshot.links if self._snapshot is not None else ()
         if self.cfg.auto_tdr_ports and prev_links:
-            now_mono = time.monotonic()
             with self._state_lock:
                 for port in sorted(self.cfg.auto_tdr_ports):
                     idx = port - 1
@@ -360,15 +360,14 @@ class SwitchCollector:
                     _, prev_spd, _ = LINK_MAP[prev_code]
                     _, cur_spd, _ = LINK_MAP[cur_code]
                     if cur_spd < prev_spd:
-                        if (now_mono - self._last_tdr_mono.get(port, -1e9)) < self.cfg.auto_tdr_cooldown_sec:
-                            continue
                         # Preserve the earliest/highest pre-drop speed if already queued.
                         if port not in self._pending_tdr or prev_spd > self._pending_tdr[port]:
                             self._pending_tdr[port] = prev_spd
                         LOG.warning("Port %d regressed %d->%d Mbps; queued for one-shot TDR", port, prev_spd, cur_spd)
 
         # Invalidate cached TDR entries once the port recovers (returns to pre-drop speed,
-        # or comes up at any speed after a cached link-down result), while keeping _last_tdr_ts.
+        # or comes up at any speed after a cached link-down result) OR degrades further below
+        # the speed at which the reading was taken, while keeping _last_tdr_ts.
         # Overlay remaining cached results only while the switch reports -1 (untested).
         with self._state_lock:
             for port in list(self._cached_cable):
@@ -380,7 +379,7 @@ class SwitchCollector:
                     continue
                 cur_spd = LINK_MAP[cur_code][1]
                 _st, _dist, _ts, pre_drop_spd, tested_spd = self._cached_cable[port]
-                if cur_spd >= pre_drop_spd or (tested_spd == 0 and cur_spd > 0):
+                if cur_spd >= pre_drop_spd or cur_spd < tested_spd or (tested_spd == 0 and cur_spd > 0):
                     del self._cached_cable[port]
             cached_snapshot = dict(self._cached_cable)
         if cached_snapshot:
@@ -393,7 +392,7 @@ class SwitchCollector:
                 cur_code = links[idx]
                 if cur_code in LINK_MAP:
                     cur_spd = LINK_MAP[cur_code][1]
-                    if cur_spd < pre_drop_spd and not (tested_spd == 0 and cur_spd > 0):
+                    if tested_spd <= cur_spd < pre_drop_spd and not (tested_spd == 0 and cur_spd > 0):
                         cs_list[idx] = st_val
                         cl_list[idx] = dist_val
             cable_states = tuple(cs_list)
@@ -502,8 +501,11 @@ class SwitchCollector:
                 return snap
             raise RuntimeError("No fresh snapshot cached")
 
-        acquired = self._lock.acquire(blocking=True)
-        if not acquired:
+        # Opportunistic lock acquisition avoids racing with TDR worker startup when a valid snapshot exists.
+        if allow_stale and snap is not None and (now - snap.ts_mono) <= self.cfg.stale_max_age_sec:
+            if not self._lock.acquire(blocking=False):
+                return snap
+        elif not self._lock.acquire(blocking=True):
             raise RuntimeError("Lock acquisition failed")
         should_spawn_tdr = False
         try:
@@ -548,7 +550,11 @@ class SwitchCollector:
                 self._last_err_ts = 0.0
                 self._last_err_msg = ""
                 with self._state_lock:
-                    if self._pending_tdr and not self._tdr_running:
+                    has_ready_tdr = any(
+                        (now_done - self._last_tdr_mono.get(p, -1e9)) >= self.cfg.auto_tdr_cooldown_sec
+                        for p in self._pending_tdr
+                    )
+                    if has_ready_tdr and not self._tdr_running:
                         self._tdr_running = True
                         should_spawn_tdr = True
                 return new_snap
@@ -614,7 +620,7 @@ class SwitchCollector:
                     cur_code = snap.links[idx]
                     if cur_code in LINK_MAP:
                         cur_spd = LINK_MAP[cur_code][1]
-                        if cur_spd < pre_drop_spd and not (tested_spd == 0 and cur_spd > 0):
+                        if tested_spd <= cur_spd < pre_drop_spd and not (tested_spd == 0 and cur_spd > 0):
                             cs_list = list(snap.cable_states[: snap.num_ports]) if len(snap.cable_states) >= snap.num_ports else [-1] * snap.num_ports
                             cl_list = list(snap.cable_lengths[: snap.num_ports]) if len(snap.cable_lengths) >= snap.num_ports else [-1] * snap.num_ports
                             cs_list[idx] = tcs[idx]
@@ -641,25 +647,34 @@ class SwitchCollector:
             while processed < max_items:
                 now_mono = time.monotonic()
                 snap = self._snapshot
+                selected: tuple[int, int, int] | None = None
                 with self._state_lock:
                     if not self._pending_tdr:
                         break
-                    port = next(iter(self._pending_tdr))
-                    pre_drop_spd = self._pending_tdr.pop(port)
-                    # Discard job if port recovered (or link code is unknown) before recording cooldown.
-                    idx = port - 1
-                    if snap is None or idx >= len(snap.links):
-                        continue
-                    cur_code = snap.links[idx]
-                    if cur_code not in LINK_MAP:
-                        continue
-                    cur_spd = LINK_MAP[cur_code][1]
-                    if cur_spd >= pre_drop_spd:
-                        continue
-                    if (now_mono - self._last_tdr_mono.get(port, -1e9)) < self.cfg.auto_tdr_cooldown_sec:
-                        continue
-                    self._last_tdr_mono[port] = now_mono
-                self._execute_tdr_port(port, pre_drop_spd, cur_spd)
+                    for port, pre_drop_spd in list(self._pending_tdr.items()):
+                        # Discard job if port recovered (or link code is unknown) before recording cooldown.
+                        idx = port - 1
+                        if snap is None or idx >= len(snap.links):
+                            del self._pending_tdr[port]
+                            continue
+                        cur_code = snap.links[idx]
+                        if cur_code not in LINK_MAP:
+                            del self._pending_tdr[port]
+                            continue
+                        cur_spd = LINK_MAP[cur_code][1]
+                        if cur_spd >= pre_drop_spd:
+                            del self._pending_tdr[port]
+                            continue
+                        # Leave cooling-down jobs queued and move on to other ready ports.
+                        if (now_mono - self._last_tdr_mono.get(port, -1e9)) < self.cfg.auto_tdr_cooldown_sec:
+                            continue
+                        del self._pending_tdr[port]
+                        self._last_tdr_mono[port] = now_mono
+                        selected = (port, pre_drop_spd, cur_spd)
+                        break
+                if selected is None:
+                    break
+                self._execute_tdr_port(*selected)
                 processed += 1
             return processed
         finally:
@@ -672,10 +687,7 @@ class SwitchCollector:
         p = self.cfg.metric_prefix
         host_lbl = _escape_prom_label(self.cfg.switch_host)
         try:
-            with self._state_lock:
-                tdr_running = self._tdr_running
-            blocking = (self._snapshot is None) or not tdr_running
-            snap = self.get_snapshot(allow_stale=True, blocking=blocking)
+            snap = self.get_snapshot(allow_stale=True, blocking=True)
             is_fresh = (time.monotonic() - snap.ts_mono) <= self.cfg.cache_ttl_sec * 2 or self._last_err_ts == 0
             up_val = 1 if is_fresh else 0
         except Exception:
