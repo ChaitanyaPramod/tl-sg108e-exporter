@@ -265,6 +265,8 @@ class SwitchCollector:
         self._last_tdr_mono: dict[int, float] = {}
         # port -> pre_drop_speed_mbps (FIFO via dict insertion order)
         self._pending_tdr: dict[int, int] = {}
+        self._pending_tdr_attempts: dict[int, int] = {}
+        self._pending_tdr_retry_after: dict[int, float] = {}
         self._tdr_running: bool = False
 
     def _port_name(self, port: int) -> str:
@@ -552,6 +554,7 @@ class SwitchCollector:
                 with self._state_lock:
                     has_ready_tdr = any(
                         (now_done - self._last_tdr_mono.get(p, -1e9)) >= self.cfg.auto_tdr_cooldown_sec
+                        and now_done >= self._pending_tdr_retry_after.get(p, -1e9)
                         for p in self._pending_tdr
                     )
                     if has_ready_tdr and not self._tdr_running:
@@ -584,7 +587,8 @@ class SwitchCollector:
             with self._state_lock:
                 self._tdr_running = False
 
-    def _execute_tdr_port(self, port: int, pre_drop_spd: int, tested_spd: int) -> None:
+    def _execute_tdr_port(self, port: int, pre_drop_spd: int, tested_spd: int) -> str:
+        """Run one-shot TDR. Returns 'ok', 'pre_request_error', or 'post_request_error'."""
         cj = http.cookiejar.CookieJar()
         opener = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(cj),
@@ -595,6 +599,7 @@ class SwitchCollector:
             {"username": self.cfg.switch_user, "password": self.cfg.switch_pass, "logon": "Login"}
         ).encode("utf-8")
         logged_in = False
+        tdr_sent = False
         idx = port - 1
         try:
             _read_limited(
@@ -603,6 +608,7 @@ class SwitchCollector:
                 self.cfg.http_timeout_sec,
             )
             logged_in = True
+            tdr_sent = True
             tdr_html = _read_limited(
                 opener,
                 f"{base}/cable_diag_get.cgi?chk_{port}={port}&Apply=Apply",
@@ -627,8 +633,11 @@ class SwitchCollector:
                             cl_list[idx] = tcl[idx]
                             self._snapshot = replace(snap, cable_states=tuple(cs_list), cable_lengths=tuple(cl_list))
                 LOG.warning("Port %d TDR result: state=%d distance=%dm", port, tcs[idx], tcl[idx])
+                return "ok"
+            return "post_request_error"
         except Exception as exc:
-            LOG.warning("Port %d auto-TDR failed: %s", port, exc)
+            LOG.warning("Port %d auto-TDR failed (%s): %s", port, "post-request" if tdr_sent else "pre-request", exc)
+            return "post_request_error" if tdr_sent else "pre_request_error"
         finally:
             if logged_in:
                 try:
@@ -643,6 +652,8 @@ class SwitchCollector:
         if not self._lock.acquire(blocking=False):
             return 0
         processed = 0
+        max_pre_req_attempts = 3
+        retry_delay_sec = 60.0
         try:
             while processed < max_items:
                 now_mono = time.monotonic()
@@ -656,25 +667,52 @@ class SwitchCollector:
                         idx = port - 1
                         if snap is None or idx >= len(snap.links):
                             del self._pending_tdr[port]
+                            self._pending_tdr_attempts.pop(port, None)
+                            self._pending_tdr_retry_after.pop(port, None)
                             continue
                         cur_code = snap.links[idx]
                         if cur_code not in LINK_MAP:
                             del self._pending_tdr[port]
+                            self._pending_tdr_attempts.pop(port, None)
+                            self._pending_tdr_retry_after.pop(port, None)
                             continue
                         cur_spd = LINK_MAP[cur_code][1]
                         if cur_spd >= pre_drop_spd:
                             del self._pending_tdr[port]
+                            self._pending_tdr_attempts.pop(port, None)
+                            self._pending_tdr_retry_after.pop(port, None)
                             continue
-                        # Leave cooling-down jobs queued and move on to other ready ports.
+                        # Leave cooling-down or retry-backed-off jobs queued and move on to other ready ports.
                         if (now_mono - self._last_tdr_mono.get(port, -1e9)) < self.cfg.auto_tdr_cooldown_sec:
                             continue
+                        if now_mono < self._pending_tdr_retry_after.get(port, -1e9):
+                            continue
                         del self._pending_tdr[port]
-                        self._last_tdr_mono[port] = now_mono
                         selected = (port, pre_drop_spd, cur_spd)
                         break
                 if selected is None:
                     break
-                self._execute_tdr_port(*selected)
+                port, pre_drop_spd, cur_spd = selected
+                status = self._execute_tdr_port(port, pre_drop_spd, cur_spd)
+                done_mono = time.monotonic()
+                with self._state_lock:
+                    if status == "pre_request_error":
+                        attempts = self._pending_tdr_attempts.get(port, 0) + 1
+                        if attempts < max_pre_req_attempts:
+                            self._pending_tdr_attempts[port] = attempts
+                            self._pending_tdr_retry_after[port] = done_mono + retry_delay_sec
+                            if port not in self._pending_tdr or pre_drop_spd > self._pending_tdr[port]:
+                                self._pending_tdr[port] = pre_drop_spd
+                        else:
+                            # Exhausted bounded pre-request retries; charge full cooldown.
+                            self._pending_tdr_attempts.pop(port, None)
+                            self._pending_tdr_retry_after.pop(port, None)
+                            self._last_tdr_mono[port] = done_mono
+                    else:
+                        # On 'ok' or 'post_request_error' (request may already have run), charge full cooldown.
+                        self._pending_tdr_attempts.pop(port, None)
+                        self._pending_tdr_retry_after.pop(port, None)
+                        self._last_tdr_mono[port] = done_mono
                 processed += 1
             return processed
         finally:

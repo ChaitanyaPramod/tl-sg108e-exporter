@@ -459,6 +459,38 @@ class TestExporter(unittest.TestCase):
         finally:
             c7._lock.release()
 
+        # Pre-request failure (e.g. login error) keeps port queued with short retry delay and caps at 3 attempts
+        c8 = exp.SwitchCollector(cfg)
+        c8._snapshot = replace(_seeded_collector(2)._snapshot, links=(6, 5))
+        c8._pending_tdr[2] = 1000
+        with mock.patch.object(exp, "_read_limited", side_effect=OSError("login failed")):
+            self.assertEqual(c8.run_pending_tdr(max_items=1), 1)
+        self.assertEqual(c8._pending_tdr, {2: 1000})
+        self.assertEqual(c8._pending_tdr_attempts[2], 1)
+        self.assertNotIn(2, c8._last_tdr_mono)
+        # Immediately calling again respects retry_after backoff
+        with mock.patch.object(exp, "_read_limited") as m_skip:
+            self.assertEqual(c8.run_pending_tdr(max_items=1), 0)
+        self.assertEqual(m_skip.call_count, 0)
+        # Simulate attempts 2 and 3 failing -> charges full cooldown and drops from queue
+        c8._pending_tdr_retry_after[2] = 0.0
+        with mock.patch.object(exp, "_read_limited", side_effect=OSError("login failed")):
+            c8.run_pending_tdr(max_items=1)
+        c8._pending_tdr_retry_after[2] = 0.0
+        with mock.patch.object(exp, "_read_limited", side_effect=OSError("login failed")):
+            c8.run_pending_tdr(max_items=1)
+        self.assertNotIn(2, c8._pending_tdr)
+        self.assertIn(2, c8._last_tdr_mono)
+
+        # Post-request failure (timeout after sending cable_diag_get.cgi) charges full cooldown immediately
+        c9 = exp.SwitchCollector(cfg)
+        c9._snapshot = replace(_seeded_collector(2)._snapshot, links=(6, 5))
+        c9._pending_tdr[2] = 1000
+        with mock.patch.object(exp, "_read_limited", side_effect=["", TimeoutError("tdr timeout"), ""]):
+            self.assertEqual(c9.run_pending_tdr(max_items=1), 1)
+        self.assertNotIn(2, c9._pending_tdr)
+        self.assertIn(2, c9._last_tdr_mono)
+
     def test_config_rejects_empty_community(self):
         import os
         old = dict(os.environ)
