@@ -219,12 +219,10 @@ class TestExporter(unittest.TestCase):
                 "SNMP_PORT": "0",
                 "AUTO_TDR_PORTS": "4,8",
                 "AUTO_TDR_COOLDOWN_SEC": "900",
-                "AUTO_TDR_ON_DOWN": "1",
             })
             cfg = exp.Config.from_env()
             self.assertEqual(cfg.auto_tdr_ports, frozenset({4, 8}))
             self.assertEqual(cfg.auto_tdr_cooldown_sec, 900.0)
-            self.assertTrue(cfg.auto_tdr_on_down)
         finally:
             os.environ.clear()
             os.environ.update(old)
@@ -269,12 +267,12 @@ class TestExporter(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c._fetch_switch({"mac": "00:11:22:33:44:55"}, False)
 
-    def test_auto_tdr_100_to_10_and_on_down_opt_in(self):
+    def test_auto_tdr_100_to_10_and_link_down(self):
         from dataclasses import replace
         from unittest import mock
 
-        # 100->10 downshift triggers even with auto_tdr_on_down=False
-        cfg_ds = exp.Config(switch_host="192.0.2.8", switch_user="a", switch_pass="b", snmp_port=0, auto_tdr_ports=frozenset({2}), auto_tdr_on_down=False)
+        cfg_ds = exp.Config(switch_host="192.0.2.8", switch_user="a", switch_pass="b", snmp_port=0, auto_tdr_ports=frozenset({2}))
+        # 100->10 downshift triggers
         c1 = exp.SwitchCollector(cfg_ds)
         c1._snapshot = replace(_seeded_collector(2)._snapshot, links=(6, 5))  # port 2 at 100Mbps
         res_100_10 = [
@@ -289,24 +287,9 @@ class TestExporter(unittest.TestCase):
         self.assertEqual(raw["cable_states"], (-1, 3))
         self.assertEqual(raw["cable_lengths"], (-1, 9))
 
-        # 1000->0 does NOT trigger when auto_tdr_on_down=False
+        # 1000->0 link loss triggers under the single AUTO_TDR_PORTS flag
         c2 = exp.SwitchCollector(cfg_ds)
         c2._snapshot = replace(_seeded_collector(2)._snapshot, links=(6, 6))
-        res_down = [
-            "",
-            "var state:[1,1]; var link_status:[6,0]; var pkts:[1,0,1,0,1,0,1,0]; var max_port_num=2;",
-            "var cablestate=[-1,-1]; var cablelength=[-1,-1];",
-            "",
-        ]
-        with mock.patch.object(exp, "_read_limited", side_effect=res_down) as m:
-            raw2 = c2._fetch_switch({"mac": "00:11:22:33:44:55"}, False)
-        self.assertEqual(m.call_count, 4)  # no cable_diag_get.cgi call
-        self.assertEqual(raw2["cable_states"], (-1, -1))
-
-        # 1000->0 DOES trigger when auto_tdr_on_down=True
-        cfg_dn = exp.Config(switch_host="192.0.2.8", switch_user="a", switch_pass="b", snmp_port=0, auto_tdr_ports=frozenset({2}), auto_tdr_on_down=True)
-        c3 = exp.SwitchCollector(cfg_dn)
-        c3._snapshot = replace(_seeded_collector(2)._snapshot, links=(6, 6))
         res_down_tdr = [
             "",
             "var state:[1,1]; var link_status:[6,0]; var pkts:[1,0,1,0,1,0,1,0]; var max_port_num=2;",
@@ -315,9 +298,9 @@ class TestExporter(unittest.TestCase):
             "",
         ]
         with mock.patch.object(exp, "_read_limited", side_effect=res_down_tdr):
-            raw3 = c3._fetch_switch({"mac": "00:11:22:33:44:55"}, False)
-        self.assertEqual(raw3["cable_states"], (-1, 2))
-        self.assertEqual(raw3["cable_lengths"], (-1, 14))
+            raw2 = c2._fetch_switch({"mac": "00:11:22:33:44:55"}, False)
+        self.assertEqual(raw2["cable_states"], (-1, 2))
+        self.assertEqual(raw2["cable_lengths"], (-1, 14))
 
     def test_config_rejects_empty_community(self):
         import os

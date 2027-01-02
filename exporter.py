@@ -92,7 +92,6 @@ class Config:
     sys_location: str = ""
     auto_tdr_ports: frozenset[int] = frozenset()
     auto_tdr_cooldown_sec: float = 1800.0
-    auto_tdr_on_down: bool = False
     max_response_bytes: int = MAX_RESPONSE_BYTES
     max_varbinds: int = MAX_VARBINDS
 
@@ -139,7 +138,6 @@ class Config:
             if not (1 <= p <= 64):
                 raise ValueError(f"Invalid port in AUTO_TDR_PORTS: {p}")
         auto_tdr_cooldown = _parse_nonneg_float(os.environ.get("AUTO_TDR_COOLDOWN_SEC", "1800"), "AUTO_TDR_COOLDOWN_SEC")
-        auto_tdr_on_down = os.environ.get("AUTO_TDR_ON_DOWN", "0").lower() in ("1", "true", "yes")
 
         return cls(
             switch_host=host,
@@ -163,7 +161,6 @@ class Config:
             sys_location=os.environ.get("SYS_LOCATION", ""),
             auto_tdr_ports=auto_tdr_ports,
             auto_tdr_cooldown_sec=auto_tdr_cooldown,
-            auto_tdr_on_down=auto_tdr_on_down,
         )
 
 
@@ -306,7 +303,7 @@ class SwitchCollector:
             except Exception as exc:
                 LOG.debug("CableDiagRpm.htm unavailable on %s: %s", self.cfg.switch_host, exc)
 
-            # Optional one-shot TDR on speed downshifts (and link-down when opted in) for AUTO_TDR_PORTS.
+            # Optional one-shot TDR on speed downshifts or link-down drops for AUTO_TDR_PORTS.
             fresh_tdr_ports: set[int] = set()
             prev_links = self._snapshot.links if self._snapshot is not None else ()
             if self.cfg.auto_tdr_ports and prev_links:
@@ -317,9 +314,7 @@ class SwitchCollector:
                         continue
                     _, prev_spd, _ = LINK_MAP.get(prev_links[idx], (0, 0, 0))
                     _, cur_spd, _ = LINK_MAP.get(links[idx], (0, 0, 0))
-                    is_downshift = 0 < cur_spd < prev_spd
-                    is_link_down = self.cfg.auto_tdr_on_down and prev_spd > 0 and cur_spd == 0
-                    if is_downshift or is_link_down:
+                    if cur_spd < prev_spd:
                         if (now_mono - self._last_tdr_mono.get(port, -1e9)) < self.cfg.auto_tdr_cooldown_sec:
                             continue
                         self._last_tdr_mono[port] = now_mono
